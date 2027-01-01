@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check-solver-and-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            gcc libc6-dev libgomp1 git xz-utils fonts-dejavu-core
+          python -m pip install --upgrade pip
+          pip install matplotlib numpy
+
+      - name: Run solver equivalence and fuzz check
+        run: |
+          bash check/check.sh /tmp/faster-herculex-check
+
+      - name: Verify deterministic chart generation
+        run: |
+          sha_before=$(sha256sum results/herculex-speedup.png | awk '{print $1}')
+          python scripts/build_chart.py
+          sha_after=$(sha256sum results/herculex-speedup.png | awk '{print $1}')
+          test "$sha_before" = "$sha_after" || {
+            echo "Chart output drifted: $sha_before != $sha_after" >&2
+            exit 1
+          }
+
+      - name: Validate Markdown links, anchors, fences, and portfolio bar
+        run: |
+          python - <<'PY'
+          import re
+          import urllib.parse
+          from pathlib import Path
+
+          ROOT = Path(".").resolve()
+          md_files = sorted(p for p in ROOT.rglob("*.md") if ".git" not in p.parts)
+          assert md_files, "No Markdown files found"
+
+          def gfm_slug(heading_text: str) -> str:
+              s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading_text)
+              s = s.replace("`", "").replace("*", "")
+              s = s.strip().lower()
+              s = re.sub(r"[^\w\- ]", "", s)
+              return s.replace(" ", "-")
+
+          slugs_by_file: dict[Path, set[str]] = {}
+          for md in md_files:
+              lines = md.read_text(encoding="utf-8").splitlines()
+              in_fence = False
+              fence_char = ""
+              fence_len = 0
+              counts: dict[str, int] = {}
+              file_slugs: set[str] = set()
+              for idx, line in enumerate(lines, start=1):
+                  m_fence = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
+                  if not in_fence and m_fence:
+                      marker, info = m_fence.group(1), m_fence.group(2).strip()
+                      if md.name == "README.md" or info == "":
+                          assert info != "", f"{md}:{idx}: untagged fenced code block"
+                      in_fence = True
+                      fence_char = marker[0]
+                      fence_len = len(marker)
+                      continue
+                  if in_fence and m_fence:
+                      marker, rest = m_fence.group(1), m_fence.group(2).strip()
+                      if marker[0] == fence_char and len(marker) >= fence_len and rest == "":
+                          in_fence = False
+                      continue
+                  if not in_fence:
+                      m_head = re.match(r"^[ ]{0,3}#{1,6}\s+(.+?)\s*#*$", line)
+                      if m_head:
+                          base = gfm_slug(m_head.group(1))
+                          n = counts.get(base, 0)
+                          counts[base] = n + 1
+                          file_slugs.add(base if n == 0 else f"{base}-{n}")
+              assert not in_fence, f"{md}: unclosed fenced code block"
+              slugs_by_file[md.resolve()] = file_slugs
+
+          readme = (ROOT / "README.md").resolve()
+          readme_lines = readme.read_text(encoding="utf-8").splitlines()
+          assert readme_lines[0] == "# HerculeX's sheet tracing, 1.7 to 2.3 times faster on processors, with the same files"
+          assert len(readme_lines) >= 3 and "https://github.com/mh0pe/vesuvius-worklog" in readme_lines[2]
+
+          anchors_checked = 0
+          for md in md_files:
+              lines = md.read_text(encoding="utf-8").splitlines()
+              in_fence = False
+              fence_char = ""
+              fence_len = 0
+              for idx, line in enumerate(lines, start=1):
+                  m_fence = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
+                  if not in_fence and m_fence:
+                      in_fence = True
+                      fence_char = m_fence.group(1)[0]
+                      fence_len = len(m_fence.group(1))
+                      continue
+                  if in_fence and m_fence:
+                      marker, rest = m_fence.group(1), m_fence.group(2).strip()
+                      if marker[0] == fence_char and len(marker) >= fence_len and rest == "":
+                          in_fence = False
+                      continue
+                  if in_fence:
+                      continue
+                  stripped = re.sub(r"`+[^`]*`+", "", line)
+                  for m_link in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", stripped):
+                      raw = m_link.group(1).strip()
+                      if raw.startswith("<") and raw.endswith(">"):
+                          raw = raw[1:-1].strip()
+                      else:
+                          raw = raw.split()[0]
+                      if raw.startswith(("http://", "https://", "mailto:")):
+                          continue
+                      path_part, has_hash, frag = raw.partition("#")
+                      if not path_part:
+                          assert has_hash and frag, f"{md}:{idx}: empty link target"
+                          assert frag in slugs_by_file[md.resolve()], f"{md}:{idx}: broken anchor #{frag}"
+                          if md.resolve() == readme:
+                              anchors_checked += 1
+                      else:
+                          target = (md.parent / urllib.parse.unquote(path_part)).resolve()
+                          assert target.exists(), f"{md}:{idx}: broken relative link {raw!r}"
+                          assert ROOT in target.parents or target == ROOT, f"{md}:{idx}: link escapes repo"
+                          if has_hash and frag and target.suffix.lower() == ".md":
+                              assert frag in slugs_by_file[target], f"{md}:{idx}: broken anchor {raw!r}"
+          print(f"Markdown validation passed across {len(md_files)} files ({anchors_checked} README anchors).")
+          PY
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and run Docker check container
+        run: |
+          docker build -t faster-herculex:ci .
+          docker run --rm faster-herculex:ci

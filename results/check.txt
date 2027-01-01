@@ -1,0 +1,9 @@
+golden test passed
+small-1299 [HX_TURNS_OLD=1] cuts 97 lowest price 1528443 seconds 3.242 SAME
+small-1299 [HX_TURNS_THREADS=1] cuts 97 lowest price 1528443 seconds 0.323 SAME
+small-1299 [HX_TURNS_PLAIN=1] cuts 97 lowest price 1528443 seconds 0.475 SAME
+1299-z2304-3072 [HX_TURNS_OLD=1] cuts 126 lowest price 20228206 seconds 43.503 SAME
+1299-z2304-3072 [HX_TURNS_THREADS=1] cuts 126 lowest price 20228206 seconds 7.244 SAME
+1299-z2304-3072 [HX_TURNS_PLAIN=1] cuts 126 lowest price 20228206 seconds 9.785 SAME
+seed 21: 127 puzzles (66 with over 20 cuts), 0 different, 0 refused
+ALL SAME
